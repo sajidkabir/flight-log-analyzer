@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flight Log Analyzer - Sajid Kabir Saji</title>
+<meta name="description" content="Drop a drone flight log CSV and get a plain-English health report: battery sag, motor balance, vibration, distance, and verdicts. Parsed in your browser, nothing uploaded.">
+<style>
+  :root { --bg:#101014; --bg-soft:#17171e; --panel:#1b1b23; --line:#2b2b36;
+          --text:#ece7dd; --muted:#a49e90; --faint:#6f6a5e;
+          --accent:#d9a441; --accent-soft:rgba(217,164,65,.14);
+          --ok:#57b26a; --warn:#e0a83c; --bad:#d95f4b; --radius:14px; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+         line-height:1.55; }
+  .wrap { max-width:980px; margin:0 auto; padding:0 20px 64px; }
+  header { padding:56px 0 8px; }
+  h1 { font-family:Georgia,"Times New Roman",serif; font-weight:500;
+       font-size:clamp(2rem,6vw,3.1rem); line-height:1.15; margin:0 0 12px; }
+  .lede { color:var(--muted); max-width:660px; margin:0; font-size:1.05rem; }
+  .lede b { color:var(--accent); font-weight:600; }
+  #drop { margin:32px 0 16px; border:2px dashed var(--line); border-radius:var(--radius);
+          background:var(--bg-soft); padding:44px 24px; text-align:center;
+          cursor:pointer; transition:border-color .15s, background .15s; }
+  #drop:hover, #drop.over { border-color:var(--accent); background:var(--accent-soft); }
+  #drop .big { font-family:Georgia,serif; font-size:1.5rem; margin:0 0 6px; }
+  #drop .small { color:var(--muted); margin:0; font-size:.95rem; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  button { background:var(--accent); color:#181206; border:0; border-radius:10px;
+           padding:12px 20px; font-size:1rem; font-weight:600; cursor:pointer; }
+  button:hover { filter:brightness(1.08); }
+  .ghost { background:transparent; color:var(--accent); border:1px solid var(--accent); }
+  .note { color:var(--faint); font-size:.9rem; }
+  #results { display:none; margin-top:36px; }
+  #results.show { display:block; }
+  h2 { font-family:Georgia,serif; font-weight:500; font-size:1.6rem; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 20px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+           gap:12px; margin-bottom:24px; }
+  .card { background:var(--panel); border:1px solid var(--line);
+          border-radius:var(--radius); padding:16px; }
+  .card .label { color:var(--muted); font-size:.82rem; text-transform:uppercase;
+                 letter-spacing:.06em; margin:0 0 4px; }
+  .card .value { font-size:1.55rem; font-weight:650; font-variant-numeric:tabular-nums; }
+  .card .unit { color:var(--faint); font-size:.9rem; font-weight:400; }
+  .charts { display:grid; gap:16px; grid-template-columns:1fr; margin-bottom:24px; }
+  @media (min-width:760px){ .charts{ grid-template-columns:1fr 1fr 1fr; } }
+  .chart { background:var(--panel); border:1px solid var(--line);
+           border-radius:var(--radius); padding:16px; }
+  .chart h3 { margin:0 0 10px; font-size:.95rem; font-weight:600; color:var(--muted); }
+  canvas { width:100%; height:130px; display:block; }
+  .verdicts { background:var(--panel); border:1px solid var(--line);
+              border-radius:var(--radius); padding:20px 22px; }
+  .verdicts h3 { margin:0 0 12px; font-size:1.05rem; }
+  .verdict { display:flex; gap:12px; align-items:flex-start; padding:9px 0;
+             border-top:1px solid var(--line); }
+  .verdict:first-of-type { border-top:0; }
+  .dot { width:14px; height:14px; border-radius:50%; flex:none; margin-top:5px; }
+  .ok { background:var(--ok); } .warn { background:var(--warn); } .bad { background:var(--bad); }
+  footer { margin-top:48px; color:var(--faint); font-size:.92rem; }
+  footer a { color:var(--accent); }
+  #error { display:none; margin-top:16px; color:var(--bad); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Flight Log Analyzer</h1>
+    <p class="lede">Your drone already wrote down everything that happened.
+    Drop the log here and read it like a story: how far, how high, how the
+    battery held up, and whether a motor is quietly struggling.
+    <b>Parsed in your browser. Nothing is uploaded.</b></p>
+  </header>
+
+  <div id="drop" role="button" tabindex="0" aria-label="Drop a flight log CSV">
+    <p class="big">Drop your flight log CSV</p>
+    <p class="small">PX4 ulog2csv, DJI export, Betaflight blackbox CSV, or any
+    CSV with time, altitude, voltage columns. Or tap to pick a file.</p>
+  </div>
+  <input type="file" id="file" accept=".csv,text/csv" hidden>
+  <div class="row">
+    <button id="sample">Try a sample flight</button>
+    <span class="note">No log handy? The sample is a synthetic 4-minute flight.</span>
+  </div>
+  <p id="error"></p>
+
+  <section id="results">
+    <h2 id="title">Your flight</h2>
+    <p class="sub" id="subtitle"></p>
+    <div class="cards" id="cards"></div>
+    <div class="charts">
+      <div class="chart"><h3>Altitude (m)</h3><canvas id="ch-alt"></canvas></div>
+      <div class="chart"><h3>Battery voltage (V)</h3><canvas id="ch-volt"></canvas></div>
+      <div class="chart"><h3>Speed (m/s)</h3><canvas id="ch-speed"></canvas></div>
+    </div>
+    <div class="verdicts"><h3>Health verdicts</h3><div id="verdicts"></div></div>
+  </section>
+
+  <footer>
+    <p>CSV only for now: export raw .ulg, .bin, or .bbl logs to CSV first.
+    Prefer a terminal? <a href="https://github.com/sajidkabir/flight-log-analyzer">flight-log-analyzer on GitHub</a>,
+    <code>pip install flight-log-analyzer</code>. More tools at
+    <a href="https://sajidkabir.com/tools">sajidkabir.com/tools</a>.</p>
+  </footer>
+</div>
+
+<script>
+"use strict";
+// Column detection mirrors the Python package: normalised headers,
+// alias lists, PX4 patterns, motor/accel groups.
+function norm(h){ return h.toLowerCase().replace(/[^a-z0-9]/g,""); }
+var ALIASES = {
+  time:["time","timestamp","flytime","osdflytime","times","timesec","elapsed","t"],
+  altitude:["altitude","alt","height","osdheight","relativealtitude","altitudem","heightm","altm","baroalt"],
+  speed:["speed","hspeed","osdhspeed","groundspeed","velocity","speedms","hspeedms"],
+  voltage:["voltage","vbat","batteryvoltage","volt","voltagev","batteryvoltagev"],
+  current:["current","amps","currenta","batterycurrent"],
+  batt_pct:["batterypercent","battpercent","battery","batterylevel","batterypct"],
+  lat:["latitude","lat","osdlatitude","gpslat"],
+  lon:["longitude","lon","lng","osdlongitude","gpslon"],
+  x:["x","localx","positionx"], y:["y","localy","positiony"]
+};
+function detect(headers){
+  var found={}, used={}, neg=false;
+  var px4=[["x",/vehiclelocalposition\d*x$/],["y",/vehiclelocalposition\d*y$/],
+           ["altitude",/vehiclelocalposition\d*z$/],
+           ["voltage",/batterystatus\d*voltage/],
+           ["current",/batterystatus\d*current/],
+           ["batt_pct",/batterystatus\d*remaining/]];
+  headers.forEach(function(h){ var n=norm(h);
+    px4.forEach(function(p){ if(!found[p[0]] && p[1].test(n)){
+      found[p[0]]=h; used[h]=1; if(p[0]==="altitude") neg=true; }});
+  });
+  Object.keys(ALIASES).forEach(function(ch){ if(found[ch]) return;
+    for(var i=0;i<ALIASES[ch].length;i++){
+      var m=headers.filter(function(h){return norm(h)===ALIASES[ch][i] && !used[h];})[0];
+      if(m){ found[ch]=m; used[m]=1; break; } }
+  });
+  [["time","flytime"],["altitude","height"],["altitude","altitude"],
+   ["speed","hspeed"],["voltage","voltage"],["current","current"],
+   ["lat","latitude"],["lon","longitude"]].forEach(function(f){
+    if(found[f[0]]) return;
+    var m=headers.filter(function(h){return norm(h).indexOf(f[1])>=0 && !used[h];})[0];
+    if(m){ found[f[0]]=m; used[m]=1; }
+  });
+  var motors={}, accel={};
+  headers.forEach(function(h){ if(used[h]) return; var n=norm(h);
+    var m=n.match(/(motor|actuatoroutputs?\d*output|actuatormotors?\d*control)\[?(\d+)\]?$/);
+    if(m){ motors[+m[2]]=h; return; }
+    var a=n.match(/(accel|accsmooth|acc)(?:eration)?\[?([xyz012])\]?$/);
+    if(a){ accel[{"0":"x","1":"y","2":"z"}[a[2]]||a[2]]=h; }
+  });
+  var mk=Object.keys(motors).sort(function(a,b){return a-b;});
+  if(mk.length) found.motors=mk.map(function(k){return motors[k];});
+  var ak=Object.keys(accel).sort();
+  if(ak.length>=2) found.accel=ak.map(function(k){return accel[k];});
+  var joined=headers.map(norm).join(" ");
+  found._hint = /vehiclelocalposition|batterystatus/.test(joined) ? "PX4 ulog2csv"
+    : /osd|flytime/.test(joined) ? "DJI CSV export"
+    : /accsmooth|gyroadc|loopiteration/.test(joined) ? "Betaflight blackbox CSV"
+    : "generic CSV";
+  found._neg = neg;
+  return found;
+}
+function parseCSV(text){
+  var lines=text.split(/\r?\n/).filter(function(l){
+    return l.trim() && l.trim().charAt(0)!=="#"; });
+  if(lines.length<2) throw new Error("That file has no data rows.");
+  function split(line){ // simple CSV split with quote support
+    var out=[], cur="", q=false;
+    for(var i=0;i<line.length;i++){ var c=line[i];
+      if(q){ if(c==='"'){ if(line[i+1]==='"'){cur+='"';i++;} else q=false; } else cur+=c; }
+      else if(c==='"') q=true;
+      else if(c===","){ out.push(cur); cur=""; }
+      else cur+=c; }
+    out.push(cur); return out;
+  }
+  var headers=split(lines[0]).map(function(h){return h.trim();});
+  var cols=detect(headers), idx={};
+  headers.forEach(function(h,i){ idx[h]=i; });
+  var rows=lines.slice(1).map(split);
+  var series={_hint:cols._hint};
+  Object.keys(cols).forEach(function(ch){
+    if(ch.charAt(0)==="_") return;
+    if(Array.isArray(cols[ch]))
+      series[ch]=cols[ch].map(function(h){ return rows.map(function(r){
+        var v=parseFloat(r[idx[h]]); return isNaN(v)?null:v; }); });
+    else
+      series[ch]=rows.map(function(r){
+        var v=parseFloat(r[idx[cols[ch]]]); return isNaN(v)?null:v; });
+  });
+  if(cols._neg && series.altitude)
+    series.altitude=series.altitude.map(function(v){return v===null?null:-v;});
+  normalise(series);
+  return series;
+}
+function clean(a){ return (a||[]).filter(function(v){return v!==null;}); }
+function median(a){ var s=a.slice().sort(function(x,y){return x-y;});
+  return s.length? s[Math.floor(s.length/2)] : 0; }
+function mean(a){ return a.length? a.reduce(function(s,v){return s+v;},0)/a.length : 0; }
+function normalise(s){
+  if(s.time){ var v=clean(s.time);
+    if(v.length>=2){ var span=Math.max.apply(null,v)-Math.min.apply(null,v);
+      var f = (span>1e7||v[0]>1e12)?1e6 : span>360000?1e3 : 1;
+      if(f!==1) s.time=s.time.map(function(t){return t===null?null:t/f;}); } }
+  if(s.voltage){ var vv=clean(s.voltage);
+    if(vv.length && median(vv)>100)
+      s.voltage=s.voltage.map(function(x){return x===null?null:x/100;}); }
+  if(s.batt_pct){ var p=clean(s.batt_pct);
+    if(p.length && Math.max.apply(null,p)<=1)
+      s.batt_pct=s.batt_pct.map(function(x){return x===null?null:x*100;}); }
+}
+function haversine(a,b,c,d){ var R=6371000, r=Math.PI/180;
+  var x=Math.sin((c-a)*r/2), y=Math.sin((d-b)*r/2);
+  var h=x*x+Math.cos(a*r)*Math.cos(c*r)*y*y;
+  return 2*R*Math.asin(Math.sqrt(h)); }
+
+function analyze(s){
+  var n=0; Object.keys(s).forEach(function(k){
+    if(k.charAt(0)!=="_" && !Array.isArray(s[k][0])) n=Math.max(n,s[k].length); });
+  var time=s.time||Array.from({length:n},function(_,i){return i;});
+  var tv=clean(time), t0=tv.length?Math.min.apply(null,tv):0;
+  var dur=tv.length>=2? Math.max.apply(null,tv)-t0 : 0;
+  var m={hint:s._hint, samples:n, duration:dur}, verdicts=[];
+  var alt=clean(s.altitude);
+  if(alt.length) m.maxAlt=Math.max.apply(null,alt);
+  var dist=null;
+  if(s.lat&&s.lon){ var pts=[];
+    for(var i=0;i<n;i++) if(s.lat[i]!==null&&s.lon[i]!==null&&Math.abs(s.lat[i])>0.001)
+      pts.push([s.lat[i],s.lon[i]]);
+    if(pts.length>=2){ dist=0;
+      for(var j=1;j<pts.length;j++) dist+=haversine(pts[j-1][0],pts[j-1][1],pts[j][0],pts[j][1]); } }
+  if(dist===null&&s.x&&s.y){ dist=0; var prev=null;
+    for(var k=0;k<n;k++) if(s.x[k]!==null&&s.y[k]!==null){
+      if(prev) dist+=Math.hypot(s.x[k]-prev[0],s.y[k]-prev[1]);
+      prev=[s.x[k],s.y[k]]; } }
+  if(dist!==null) m.distance=dist;
+  var spd=clean(s.speed);
+  if(spd.length){ m.maxSpeed=Math.max.apply(null,spd); m.avgSpeed=mean(spd); }
+  else if(dist!==null&&dur>0) m.avgSpeed=dist/dur;
+  var volt=s.voltage||[], vv=clean(volt), cur=s.current||[], cv=clean(cur);
+  if(vv.length){
+    var head=clean(volt.slice(0,Math.max(1,Math.floor(volt.length/20))));
+    var tail=clean(volt.slice(-Math.max(1,Math.floor(volt.length/20))));
+    m.vStart=median(head); m.vEnd=median(tail); m.vMin=Math.min.apply(null,vv);
+    var pairs=[]; for(var a=0;a<n;a++)
+      if(volt[a]!==null&&cur[a]!==null&&cur[a]!==undefined) pairs.push([volt[a],cur[a]]);
+    var sag=null;
+    if(pairs.length>=8){
+      var cs=pairs.map(function(p){return p[1];}).sort(function(x,y){return x-y;});
+      var lo=cs[Math.floor(cs.length/4)], hi=cs[Math.floor(3*cs.length/4)];
+      var rest=pairs.filter(function(p){return p[1]<=lo;}).map(function(p){return p[0];});
+      var load=pairs.filter(function(p){return p[1]>=hi;}).map(function(p){return p[0];});
+      if(rest.length&&load.length) sag=median(rest)-Math.min.apply(null,load);
+    }
+    if(sag===null) sag=m.vStart-m.vMin;
+    m.sag=sag; m.cells=Math.max(1,Math.round(m.vStart/4.2));
+    var pcs=sag/m.cells;
+    verdicts.push(pcs<0.25?["ok","Battery sag "+sag.toFixed(2)+" V ("+pcs.toFixed(2)+
+        " V per cell) is healthy (under 0.25 V per cell)."]
+      : pcs<0.45?["warn","Battery sag "+sag.toFixed(2)+" V ("+pcs.toFixed(2)+
+        " V per cell) is noticeable. The pack may be ageing or undersized."]
+      :["bad","Battery sag "+sag.toFixed(2)+" V ("+pcs.toFixed(2)+
+        " V per cell) is severe. Retire or downrate this pack."]);
+    var epc=m.vEnd/m.cells;
+    verdicts.push(epc<3.3?["bad","Landed at "+epc.toFixed(2)+
+        " V per cell, below the 3.3 V floor. That shortens pack life."]
+      : epc<3.5?["warn","Landed at "+epc.toFixed(2)+
+        " V per cell, under the 3.5 V comfort line. Land a little earlier."]
+      :["ok","Landed at "+epc.toFixed(2)+" V per cell, above the 3.5 V comfort line."]);
+  }
+  var pct=clean(s.batt_pct);
+  if(pct.length){ m.pctStart=pct[0]; m.pctEnd=pct[pct.length-1]; }
+  if(cv.length&&dur>0){ var mah=0;
+    for(var b=1;b<n;b++) if(time[b]!==null&&time[b-1]!==null&&cur[b]!==null&&cur[b-1]!==null){
+      var dt=time[b]-time[b-1];
+      if(dt>0&&dt<60) mah+=0.5*(cur[b]+cur[b-1])*dt/3.6; }
+    m.mah=mah; m.maxCurrent=Math.max.apply(null,cv); }
+  if(vv.length&&cv.length){
+    var hover=[];
+    for(var c=0;c<n;c++)
+      if(volt[c]!==null&&cur[c]!==null&&cur[c]>0&&
+         (!s.speed||s.speed[c]===null||s.speed[c]<=2)&&
+         (!s.altitude||s.altitude[c]===null||s.altitude[c]>=2))
+        hover.push(volt[c]*cur[c]);
+    if(hover.length<5){ var mc=median(cv); hover=[];
+      for(var d=0;d<n;d++) if(volt[d]!==null&&cur[d]!==null&&cur[d]>=0.7*mc&&cur[d]<=1.3*mc)
+        hover.push(volt[d]*cur[d]); }
+    if(hover.length) m.hoverW=mean(hover);
+  }
+  if(s.motors&&s.motors.length>=2){
+    var means=s.motors.map(function(mo){ var vals=clean(mo);
+      if(!vals.length) return null;
+      var floor=Math.min.apply(null,vals)+0.2*(Math.max.apply(null,vals)-Math.min.apply(null,vals));
+      var act=vals.filter(function(v){return v>=floor;});
+      return mean(act.length?act:vals); }).filter(function(v){return v!==null;});
+    if(means.length>=2&&mean(means)>0){
+      var overall=mean(means), worst=0;
+      means.forEach(function(v,i){
+        if(Math.abs(v-overall)>Math.abs(means[worst]-overall)) worst=i; });
+      var dev=Math.abs(means[worst]-overall)/overall*100;
+      m.motorMeans=means; m.motorDev=dev;
+      verdicts.push(dev>10?["warn","Motor "+(worst+1)+" averages "+dev.toFixed(1)+
+          "% away from the others (flag threshold 10%). Check that motor, its prop, and the arm."]
+        :["ok","Motors are balanced: worst motor is "+dev.toFixed(1)+
+          "% from the average (flag threshold 10%)."]);
+    }
+  }
+  if(s.accel&&s.accel.length>=2){
+    var mags=[];
+    for(var e=0;e<s.accel[0].length;e++){
+      var row=s.accel.map(function(ax){return ax[e];});
+      if(row.every(function(v){return v!==null;}))
+        mags.push(Math.sqrt(row.reduce(function(t,v){return t+v*v;},0))); }
+    if(mags.length>=10){
+      var med=median(mags), scale=med>100?9.81/med:1;
+      var scaled=mags.map(function(v){return v*scale;}), mu=mean(scaled);
+      var spread=Math.sqrt(mean(scaled.map(function(v){return (v-mu)*(v-mu);})));
+      m.vibration=spread;
+      verdicts.push(spread<2?["ok","Vibration proxy "+spread.toFixed(2)+
+          " m/s2 is low (under 2.0). Props and frame look smooth."]
+        : spread<5?["warn","Vibration proxy "+spread.toFixed(2)+
+          " m/s2 is moderate (2.0 to 5.0). Balance props, check motor screws."]
+        :["bad","Vibration proxy "+spread.toFixed(2)+
+          " m/s2 is high (over 5.0). Something is loose, bent, or out of balance."]);
+    }
+  }
+  if(!verdicts.length) verdicts.push(["warn",
+    "Not enough channels for a health verdict. Voltage, current, motor, or accel columns would unlock the checks."]);
+  return {metrics:m, verdicts:verdicts, series:s, time:time.map(function(t){
+    return t===null?null:t-t0; })};
+}
+
+function fmtDur(s){ var mm=Math.floor(s/60), ss=Math.round(s%60);
+  return mm>0? mm+" min "+ss+" s" : ss+" s"; }
+function card(label,value,unit){
+  return '<div class="card"><p class="label">'+label+'</p><div class="value">'+
+    value+' <span class="unit">'+unit+'</span></div></div>'; }
+function draw(id, xs, ys, color){
+  var cv=document.getElementById(id), dpr=window.devicePixelRatio||1;
+  var w=cv.clientWidth, h=cv.clientHeight;
+  cv.width=w*dpr; cv.height=h*dpr;
+  var ctx=cv.getContext("2d"); ctx.scale(dpr,dpr);
+  var pts=[]; for(var i=0;i<xs.length;i++)
+    if(xs[i]!==null&&ys&&ys[i]!==null&&ys[i]!==undefined) pts.push([xs[i],ys[i]]);
+  ctx.strokeStyle="#2b2b36"; ctx.beginPath();
+  ctx.moveTo(0,h-1); ctx.lineTo(w,h-1); ctx.stroke();
+  if(pts.length<2){ ctx.fillStyle="#6f6a5e"; ctx.font="13px sans-serif";
+    ctx.fillText("no data in this log",10,24); return; }
+  var xmax=Math.max.apply(null,pts.map(function(p){return p[0];}))||1;
+  var ymin=Math.min.apply(null,pts.map(function(p){return p[1];}));
+  var ymax=Math.max.apply(null,pts.map(function(p){return p[1];}));
+  if(ymax-ymin<1e-9){ ymax+=0.5; ymin-=0.5; }
+  var pad=(ymax-ymin)*0.08; ymax+=pad; ymin-=pad;
+  ctx.strokeStyle=color; ctx.lineWidth=2; ctx.beginPath();
+  pts.forEach(function(p,i){
+    var x=p[0]/xmax*(w-8)+4, y=h-6-(p[1]-ymin)/(ymax-ymin)*(h-16);
+    if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y); });
+  ctx.stroke();
+  ctx.fillStyle="#a49e90"; ctx.font="11px sans-serif";
+  ctx.fillText(ymax.toFixed(1),4,12);
+  ctx.fillText(ymin.toFixed(1),4,h-4);
+}
+function render(result, name){
+  var m=result.metrics;
+  document.getElementById("title").textContent=name;
+  document.getElementById("subtitle").textContent=
+    "Detected format: "+m.hint+" - "+m.samples+" samples - "+fmtDur(m.duration);
+  var cards=card("Duration",fmtDur(m.duration),"");
+  if(m.maxAlt!==undefined) cards+=card("Max altitude",m.maxAlt.toFixed(0),"m");
+  if(m.distance!==undefined) cards+=card("Distance",(m.distance/1000).toFixed(2),"km");
+  if(m.maxSpeed!==undefined) cards+=card("Top speed",m.maxSpeed.toFixed(1),"m/s");
+  if(m.vStart!==undefined) cards+=card("Battery",m.vStart.toFixed(2)+" to "+m.vEnd.toFixed(2),"V ("+m.cells+"S)");
+  if(m.sag!==undefined) cards+=card("Sag under load",m.sag.toFixed(2),"V");
+  if(m.mah!==undefined) cards+=card("Charge used",Math.round(m.mah),"mAh");
+  if(m.hoverW!==undefined) cards+=card("Hover power","~"+Math.round(m.hoverW),"W");
+  if(m.motorDev!==undefined) cards+=card("Motor balance",m.motorDev.toFixed(1),"% worst");
+  if(m.vibration!==undefined) cards+=card("Vibration",m.vibration.toFixed(2),"m/s2");
+  document.getElementById("cards").innerHTML=cards;
+  document.getElementById("verdicts").innerHTML=result.verdicts.map(function(v){
+    return '<div class="verdict"><span class="dot '+v[0]+'"></span><span>'+
+      v[1]+"</span></div>"; }).join("");
+  document.getElementById("results").classList.add("show");
+  draw("ch-alt",result.time,result.series.altitude,"#d9a441");
+  draw("ch-volt",result.time,result.series.voltage,"#57b26a");
+  draw("ch-speed",result.time,result.series.speed,"#7aa7d9");
+  document.getElementById("results").scrollIntoView({behavior:"smooth"});
+}
+function handle(text,name){
+  var err=document.getElementById("error"); err.style.display="none";
+  try{ render(analyze(parseCSV(text)),name); }
+  catch(e){ err.textContent="Could not read that log: "+e.message;
+    err.style.display="block"; }
+}
+// Synthetic sample flight, generated in the browser (not a real log).
+function sampleCSV(){
+  var rows=["time_s,altitude_m,speed_ms,voltage_v,current_a,battery_percent,"+
+    "latitude,longitude,motor[0],motor[1],motor[2],motor[3],accel_x,accel_y,accel_z"];
+  var seed=42; function rnd(){ seed=(seed*1103515245+12345)%2147483648;
+    return seed/2147483648; }
+  for(var t=0;t<=240;t++){
+    var alt=t<20?60*t/20 : t>215?60*(240-t)/25 : 60+4*Math.sin(t/25);
+    var ang=2*Math.PI*t/75, rad=120*Math.min(1,t/30);
+    var lat=23.8103+rad*Math.sin(ang)/111320;
+    var lon=90.4125+rad*Math.cos(ang)/(111320*Math.cos(23.8103*Math.PI/180));
+    var speed=t<215?10*Math.min(1,t/30):3;
+    var thr=0.45+0.1*Math.sin(t/9)+(t>=100&&t<=110?0.25:0);
+    var cur=6+22*thr+(rnd()-0.5)*0.8;
+    var volt=16.8-1.7*t/240-0.045*cur+(rnd()-0.5)*0.04;
+    var base=1050+650*thr;
+    var motors=[0,1,2,3].map(function(i){
+      return Math.round(base*(i===2?1.04:1)+(rnd()-0.5)*30); });
+    rows.push([t,alt.toFixed(2),speed.toFixed(2),volt.toFixed(3),cur.toFixed(2),
+      Math.max(5,100-68*t/240).toFixed(1),lat.toFixed(7),lon.toFixed(7)]
+      .concat(motors)
+      .concat([((rnd()-0.5)*1.4).toFixed(3),((rnd()-0.5)*1.4).toFixed(3),
+               (9.81+(rnd()-0.5)*1.8).toFixed(3)]).join(","));
+  }
+  return rows.join("\n");
+}
+var drop=document.getElementById("drop"), file=document.getElementById("file");
+drop.addEventListener("click",function(){ file.click(); });
+drop.addEventListener("keydown",function(e){ if(e.key==="Enter") file.click(); });
+["dragover","dragenter"].forEach(function(ev){
+  drop.addEventListener(ev,function(e){ e.preventDefault();
+    drop.classList.add("over"); }); });
+["dragleave","drop"].forEach(function(ev){
+  drop.addEventListener(ev,function(e){ e.preventDefault();
+    drop.classList.remove("over"); }); });
+drop.addEventListener("drop",function(e){
+  var f=e.dataTransfer.files[0]; if(f) readFile(f); });
+file.addEventListener("change",function(){ if(file.files[0]) readFile(file.files[0]); });
+function readFile(f){ var r=new FileReader();
+  r.onload=function(){ handle(String(r.result),f.name); };
+  r.readAsText(f); }
+document.getElementById("sample").addEventListener("click",function(){
+  handle(sampleCSV(),"Sample flight (synthetic)"); });
+</script>
+</body>
+</html>
