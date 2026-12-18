@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "flight-log-analyzer"
+version = "0.1.0"
+description = "Plain-English health reports from drone flight log CSVs: PX4 ulog2csv, DJI CSV, Betaflight blackbox CSV, and generic CSV"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Sajid Kabir Saji" }]
+requires-python = ">=3.10"
+keywords = ["uav", "drone", "flight-log", "px4", "dji", "betaflight", "blackbox", "battery", "aviation"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Information Analysis",
+]
+
+[project.urls]
+Homepage = "https://github.com/sajidkabir/flight-log-analyzer"
+Repository = "https://github.com/sajidkabir/flight-log-analyzer"
+Issues = "https://github.com/sajidkabir/flight-log-analyzer/issues"
+Changelog = "https://github.com/sajidkabir/flight-log-analyzer/blob/main/CHANGELOG.md"
+
+[project.scripts]
+flight-log-analyzer = "flight_log_analyzer.cli:main"
+fla = "flight_log_analyzer.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/flight_log_analyzer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
