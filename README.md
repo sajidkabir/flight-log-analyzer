@@ -23,7 +23,7 @@ can support, and nothing invented.
 pip install flight-log-analyzer
 ```
 
-Debian/Ubuntu apt package: coming soon (placeholder).
+Debian/Ubuntu apt package: https://sajidkabir.github.io/apt/
 
 Or from source:
 
