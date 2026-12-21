@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-21
+
+### Added
+
+- Multi-log trend mode: pass several CSVs oldest first and battery
+  sag, internal resistance, motor deviation, vibration, hover
+  power, landing voltage, and worst satellite count are trended
+  flight to flight with stable, improving, or getting worse
+  verdicts, plus totals for airborne time, distance, and charge.
+- GPS health: satellite count, HDOP, and PX4 eph detection
+  (including vehicle_gps_position columns) with lock verdicts.
+- Flight phases: airborne time, takeoff and landing points, max
+  climb and descent rates, and max range from home.
+- Energy used in Wh, average power, and charge rate in mAh/min.
+- Battery internal resistance estimate in mOhm per cell from
+  voltage steps at current jumps, reported only when at least
+  5 usable steps exist.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "flight-log-analyzer"
-version = "0.1.0"
+version = "0.2.0"
 description = "Plain-English health reports from drone flight log CSVs: PX4 ulog2csv, DJI CSV, Betaflight blackbox CSV, and generic CSV"
 readme = "README.md"
 license = { text = "MIT" }
