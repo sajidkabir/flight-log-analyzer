@@ -152,3 +152,122 @@ def test_sample_file():
     assert m["distance_m"] > 2000
     assert m["cells_estimate"] == 4
     assert all(v["level"] == "ok" for v in result["verdicts"])
+
+
+def test_gps_health_channels_and_verdicts():
+    rows = ["time,latitude,longitude,satellites,hdop"]
+    for i in range(10):
+        rows.append("%d,23.8103,90.4125,%d,%.2f"
+                    % (i, 14 if i else 5, 0.8 if i else 3.1))
+    result = analyze(parse_csv("\n".join(rows)))
+    m = result["metrics"]
+    assert m["sats_min"] == 5
+    assert m["sats_median"] == 14
+    assert m["hdop_max"] == pytest.approx(3.1)
+    assert any(v["level"] == "bad" and "satellites" in v["text"]
+               for v in result["verdicts"])
+
+
+def test_px4_gps_columns_detected():
+    cols = detect_columns([
+        "timestamp", "vehicle_gps_position_0_satellites_used",
+        "vehicle_gps_position_0_eph",
+        "vehicle_gps_position_0_lat", "vehicle_gps_position_0_lon",
+    ])
+    assert cols["sats"] == "vehicle_gps_position_0_satellites_used"
+    assert cols["eph"] == "vehicle_gps_position_0_eph"
+
+
+def test_flight_phases_and_vertical_rates():
+    # Ground idle, climb at 5 m/s to 50 m, hold, descend at 5 m/s.
+    rows = ["time,altitude"]
+    alts = [0, 0, 0] + [5 * i for i in range(1, 11)] + [50] * 5 \
+        + [50 - 5 * i for i in range(1, 11)] + [0, 0]
+    for i, alt in enumerate(alts):
+        rows.append("%d,%d" % (i, alt))
+    m = analyze(parse_csv("\n".join(rows)))["metrics"]
+    assert m["takeoff_time_s"] == 3.0
+    assert m["max_climb_ms"] == pytest.approx(5.0, abs=0.6)
+    assert m["max_descent_ms"] == pytest.approx(5.0, abs=0.6)
+    assert 20 < m["airborne_time_s"] < len(alts)
+
+
+def test_max_range_from_home_xy():
+    rows = ["time,x,y", "0,0,0", "1,30,40", "2,0,0"]
+    m = analyze(parse_csv("\n".join(rows)))["metrics"]
+    assert m["max_range_from_home_m"] == 50.0
+
+
+def test_energy_and_charge_rate():
+    # 16 V at 10 A for 60 s: 160 W, 2.67 Wh, 167 mAh.
+    rows = ["time,voltage,current"]
+    for i in range(61):
+        rows.append("%d,16.0,10" % i)
+    m = analyze(parse_csv("\n".join(rows)))["metrics"]
+    assert m["energy_used_wh"] == pytest.approx(2.67, abs=0.05)
+    assert m["avg_power_w"] == 160.0
+    assert m["charge_per_min_mah"] == pytest.approx(167, abs=2)
+
+
+def test_internal_resistance_from_current_steps():
+    # True pack resistance 40 mOhm total on a 4S pack: 10 mOhm/cell.
+    rows = ["time,voltage,current"]
+    for i in range(60):
+        current = 5 if i % 2 == 0 else 25
+        voltage = 16.8 - 0.040 * current
+        rows.append("%d,%.3f,%d" % (i, voltage, current))
+    result = analyze(parse_csv("\n".join(rows)))
+    m = result["metrics"]
+    assert m["internal_resistance_mohm"] == pytest.approx(40.0, abs=1.0)
+    assert m["internal_resistance_per_cell_mohm"] == pytest.approx(
+        10.0, abs=0.5)
+    assert any("internal resistance" in v["text"]
+               for v in result["verdicts"])
+
+
+def test_no_internal_resistance_without_steps():
+    # Smooth current: no usable steps, so no invented number.
+    rows = ["time,voltage,current"]
+    for i in range(30):
+        rows.append("%d,%.2f,%.1f" % (i, 16.8 - 0.01 * i, 10 + 0.1 * i))
+    m = analyze(parse_csv("\n".join(rows)))["metrics"]
+    assert "internal_resistance_mohm" not in m
+
+
+def test_trend_flags_worsening_sag(tmp_path):
+    from flight_log_analyzer import analyze_many
+    paths = []
+    for flight, sag in enumerate([0.4, 0.6, 0.8, 1.0]):
+        rows = ["time,voltage,current"]
+        for i in range(40):
+            current = 2 if i % 2 == 0 else 30
+            voltage = 16.8 if i % 2 == 0 else 16.8 - sag
+            rows.append("%d,%.2f,%d" % (i, voltage, current))
+        path = tmp_path / ("flight%d.csv" % flight)
+        path.write_text("\n".join(rows))
+        paths.append(str(path))
+    result = analyze_many(paths)
+    assert result["totals"]["flights"] == 4
+    sag_trend = [t for t in result["trends"]
+                 if t["metric"] == "max_sag_v"][0]
+    assert sag_trend["change_per_flight"] == pytest.approx(0.2, abs=0.05)
+    assert any(v["level"] == "warn" and "sag" in v["text"].lower()
+               for v in result["verdicts"])
+
+
+def test_trend_stable_pack_not_flagged(tmp_path):
+    from flight_log_analyzer import analyze_many
+    paths = []
+    for flight in range(3):
+        rows = ["time,voltage,current"]
+        for i in range(40):
+            current = 2 if i % 2 == 0 else 30
+            voltage = 16.8 if i % 2 == 0 else 16.3
+            rows.append("%d,%.2f,%d" % (i, voltage, current))
+        path = tmp_path / ("stable%d.csv" % flight)
+        path.write_text("\n".join(rows))
+        paths.append(str(path))
+    result = analyze_many(paths)
+    assert not any(v["level"] in ("warn", "bad")
+                   and "getting worse" in v["text"]
+                   for v in result["verdicts"])

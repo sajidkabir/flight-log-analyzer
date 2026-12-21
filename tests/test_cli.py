@@ -25,3 +25,17 @@ def test_cli_json(capsys):
 def test_cli_missing_file(capsys):
     assert main(["does-not-exist.csv"]) == 1
     assert "error" in capsys.readouterr().err
+
+
+def test_cli_trend_multiple_logs(capsys):
+    assert main([SAMPLE, SAMPLE, SAMPLE]) == 0
+    out = capsys.readouterr().out
+    assert "Flight log trend: 3 flights" in out
+    assert "Trend verdicts" in out
+
+
+def test_cli_trend_json(capsys):
+    assert main([SAMPLE, SAMPLE, SAMPLE, "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["totals"]["flights"] == 3
+    assert data["trends"]
