@@ -41,6 +41,11 @@ _ALIASES = {
             "gpslongitude"],
     "x": ["x", "localx", "positionx"],
     "y": ["y", "localy", "positiony"],
+    "sats": ["satellites", "satellite", "satcount", "numsat", "numsats",
+             "numsv", "gpsnum", "gpssatellites", "satellitesused",
+             "osdgpsnum", "gpsnumsat"],
+    "hdop": ["hdop", "gpshdop", "osdhdop"],
+    "eph": ["eph", "gpseph", "hacc", "horizontalaccuracy"],
 }
 
 # PX4 ulog2csv headers, e.g. vehicle_local_position_0_x,
@@ -52,6 +57,9 @@ _PX4_PATTERNS = [
     ("voltage", re.compile(r"batterystatus\d*voltage")),
     ("current", re.compile(r"batterystatus\d*current")),
     ("batt_pct", re.compile(r"batterystatus\d*remaining")),
+    ("sats", re.compile(r"(vehiclegpsposition|gpsposition)\d*satellitesused")),
+    ("eph", re.compile(r"(vehiclegpsposition|gpsposition)\d*eph$")),
+    ("hdop", re.compile(r"(vehiclegpsposition|gpsposition)\d*hdop$")),
 ]
 
 _MOTOR_RE = re.compile(
@@ -104,6 +112,8 @@ def detect_columns(headers):
         ("current", ("current",)),
         ("lat", ("latitude",)),
         ("lon", ("longitude",)),
+        ("sats", ("satellite", "satcount", "gpsnum")),
+        ("hdop", ("hdop",)),
     ]
     for channel, needles in fallbacks:
         if channel in found:
@@ -295,6 +305,46 @@ def analyze(series):
         metrics["max_altitude_m"] = round(max(alt), 1)
         metrics["min_altitude_m"] = round(min(alt), 1)
 
+    # Flight phases and vertical rates. Airborne means at least 2 m
+    # above the lowest altitude in the log, which works for both
+    # relative altitude and GPS altitude exports.
+    alt_series = series.get("altitude") or []
+    if alt and len(alt_series) == len(rel_time):
+        ground = min(alt)
+        airborne = [
+            (t, a) for t, a in zip(rel_time, alt_series)
+            if t is not None and a is not None and a - ground >= 2.0
+        ]
+        if airborne:
+            metrics["takeoff_time_s"] = round(airborne[0][0], 1)
+            metrics["landing_time_s"] = round(airborne[-1][0], 1)
+            # Integrate time spent airborne, sample by sample, so a
+            # log with a long ground idle does not inflate flight time.
+            air_time = 0.0
+            pairs_ta = [(t, a) for t, a in zip(rel_time, alt_series)
+                        if t is not None and a is not None]
+            for i in range(len(pairs_ta) - 1):
+                dt = pairs_ta[i + 1][0] - pairs_ta[i][0]
+                if 0 < dt < 60 and pairs_ta[i][1] - ground >= 2.0:
+                    air_time += dt
+            metrics["airborne_time_s"] = round(air_time, 1)
+        # Vertical rate from a short centred difference (about 2 s
+        # each side when the sample rate allows) to damp baro noise.
+        pairs_ta = [(t, a) for t, a in zip(rel_time, alt_series)
+                    if t is not None and a is not None]
+        rates = []
+        for i in range(len(pairs_ta)):
+            j = i
+            while j + 1 < len(pairs_ta) and pairs_ta[j + 1][0] - pairs_ta[i][0] <= 2.0:
+                j += 1
+            if j > i:
+                dt = pairs_ta[j][0] - pairs_ta[i][0]
+                if dt >= 0.5:
+                    rates.append((pairs_ta[j][1] - pairs_ta[i][1]) / dt)
+        if rates:
+            metrics["max_climb_ms"] = round(max(rates), 1)
+            metrics["max_descent_ms"] = round(abs(min(rates)), 1)
+
     # Distance and derived speed
     distance = None
     if "lat" in series and "lon" in series:
@@ -316,6 +366,56 @@ def analyze(series):
             )
     if distance is not None:
         metrics["distance_m"] = round(distance, 1)
+
+    # Farthest point from the first recorded position (home proxy).
+    max_range = None
+    if "lat" in series and "lon" in series:
+        pts = [(la, lo) for la, lo in zip(series["lat"], series["lon"])
+               if la is not None and lo is not None
+               and abs(la) > 0.001 and abs(lo) > 0.001]
+        if len(pts) >= 2:
+            max_range = max(_haversine_m(pts[0][0], pts[0][1], la, lo)
+                            for la, lo in pts)
+    if max_range is None and "x" in series and "y" in series:
+        pts = _paired(series["x"], series["y"])
+        if len(pts) >= 2:
+            max_range = max(math.hypot(x - pts[0][0], y - pts[0][1])
+                            for x, y in pts)
+    if max_range is not None:
+        metrics["max_range_from_home_m"] = round(max_range, 1)
+
+    # GPS health: satellite count and dilution / accuracy, when logged.
+    sats = [v for v in _clean(series.get("sats") or []) if v > 0]
+    if sats:
+        metrics["sats_min"] = int(min(sats))
+        metrics["sats_median"] = int(statistics.median(sats))
+        if min(sats) < 7:
+            verdict("bad", "GPS dropped to %d satellites (under 7). "
+                    "Position hold is unreliable down there; check "
+                    "antenna placement and shielding." % min(sats))
+        elif statistics.median(sats) < 10:
+            verdict("warn", "GPS median %d satellites is thin (under "
+                    "10). Fine in open sky, risky near buildings or "
+                    "trees." % statistics.median(sats))
+        else:
+            verdict("ok", "GPS held %d satellites at worst, %d "
+                    "typical. Healthy lock."
+                    % (min(sats), statistics.median(sats)))
+    hdop = [v for v in _clean(series.get("hdop") or []) if v > 0]
+    if hdop:
+        metrics["hdop_median"] = round(statistics.median(hdop), 2)
+        metrics["hdop_max"] = round(max(hdop), 2)
+        if max(hdop) > 2.5:
+            verdict("warn", "HDOP peaked at %.2f (over 2.5). GPS "
+                    "position was sloppy at that point in the flight."
+                    % max(hdop))
+        else:
+            verdict("ok", "HDOP stayed at or under %.2f. GPS geometry "
+                    "was good." % max(hdop))
+    eph = [v for v in _clean(series.get("eph") or []) if v > 0]
+    if eph:
+        metrics["eph_median_m"] = round(statistics.median(eph), 2)
+        metrics["eph_max_m"] = round(max(eph), 2)
 
     speed = _clean(series.get("speed") or [])
     if speed:
@@ -394,6 +494,65 @@ def analyze(series):
                 mah += 0.5 * (pairs[i][1] + pairs[i + 1][1]) * dt / 3.6
         metrics["charge_used_mah"] = round(mah, 0)
         metrics["max_current_a"] = round(max(cvals), 1)
+        if duration > 0:
+            metrics["charge_per_min_mah"] = round(mah / (duration / 60.0), 0)
+    if vvals and cvals and duration > 0:
+        # Energy used: integrate V*I over time (trapezoid).
+        triples = [(t, v, c) for t, v, c in zip(rel_time, volt, current)
+                   if t is not None and v is not None and c is not None]
+        watt_seconds = 0.0
+        for i in range(len(triples) - 1):
+            dt = triples[i + 1][0] - triples[i][0]
+            if 0 < dt < 60:
+                p0 = triples[i][1] * triples[i][2]
+                p1 = triples[i + 1][1] * triples[i + 1][2]
+                watt_seconds += 0.5 * (p0 + p1) * dt
+        if watt_seconds > 0:
+            metrics["energy_used_wh"] = round(watt_seconds / 3600.0, 2)
+            metrics["avg_power_w"] = round(watt_seconds / duration, 0)
+
+    # Battery internal resistance from current steps. When current
+    # jumps between neighbouring samples, the instant voltage change
+    # is mostly ohmic: R = -dV/dI. The median over many steps is far
+    # more robust than a V-I regression, which the falling state of
+    # charge contaminates. Reported per cell; pack size matters, so
+    # treat the verdict bands as a guide, not a lab measurement.
+    if vvals and cvals and "cells_estimate" in metrics:
+        steps = []
+        triples = [(t, v, c) for t, v, c in zip(rel_time, volt, current)
+                   if t is not None and v is not None and c is not None]
+        for i in range(len(triples) - 1):
+            dt = triples[i + 1][0] - triples[i][0]
+            di = triples[i + 1][2] - triples[i][2]
+            dv = triples[i + 1][1] - triples[i][1]
+            if 0 < dt <= 2.0 and abs(di) >= 3.0:
+                r = -dv / di
+                if 0 < r < 0.2:
+                    steps.append(r)
+        if len(steps) >= 5:
+            r_total = statistics.median(steps)
+            per_cell_mohm = r_total * 1000.0 / metrics["cells_estimate"]
+            metrics["internal_resistance_mohm"] = round(r_total * 1000.0, 1)
+            metrics["internal_resistance_per_cell_mohm"] = round(
+                per_cell_mohm, 1)
+            metrics["ir_step_count"] = len(steps)
+            if per_cell_mohm < 8.0:
+                verdict("ok", "Battery internal resistance about %.1f "
+                        "mOhm per cell (from %d current steps), in the "
+                        "healthy range for a flight pack."
+                        % (per_cell_mohm, len(steps)))
+            elif per_cell_mohm < 15.0:
+                verdict("warn", "Battery internal resistance about "
+                        "%.1f mOhm per cell (from %d current steps) "
+                        "is elevated. The pack is ageing or small for "
+                        "this load; watch it across flights."
+                        % (per_cell_mohm, len(steps)))
+            else:
+                verdict("bad", "Battery internal resistance about %.1f "
+                        "mOhm per cell (from %d current steps) is "
+                        "high. Expect heavy sag and short flights; "
+                        "plan to retire this pack."
+                        % (per_cell_mohm, len(steps)))
     if vvals and cvals:
         # Hover power: mean V*I at low speed while airborne; fall back to
         # all samples near median current when speed/altitude are absent.
@@ -488,8 +647,20 @@ _LABELS = [
     ("format_hint", "Log format (detected)", "{}"),
     ("samples", "Samples", "{}"),
     ("duration_s", "Duration", "{:.1f} s"),
+    ("airborne_time_s", "Airborne time", "{:.1f} s"),
+    ("takeoff_time_s", "Takeoff at", "{:.1f} s"),
+    ("landing_time_s", "Landing at", "{:.1f} s"),
     ("max_altitude_m", "Max altitude", "{:.1f} m"),
+    ("max_climb_ms", "Max climb rate", "{:.1f} m/s"),
+    ("max_descent_ms", "Max descent rate", "{:.1f} m/s"),
     ("distance_m", "Distance travelled", "{:.0f} m"),
+    ("max_range_from_home_m", "Max range from home", "{:.0f} m"),
+    ("sats_median", "GPS satellites (typical)", "{}"),
+    ("sats_min", "GPS satellites (worst)", "{}"),
+    ("hdop_median", "HDOP (typical)", "{:.2f}"),
+    ("hdop_max", "HDOP (worst)", "{:.2f}"),
+    ("eph_median_m", "GPS horiz. accuracy (typical)", "{:.2f} m"),
+    ("eph_max_m", "GPS horiz. accuracy (worst)", "{:.2f} m"),
     ("max_speed_ms", "Max speed", "{:.1f} m/s"),
     ("avg_speed_ms", "Average speed", "{:.1f} m/s"),
     ("voltage_start_v", "Battery start", "{:.2f} V"),
@@ -500,8 +671,13 @@ _LABELS = [
     ("battery_start_pct", "Battery start", "{:.0f}%"),
     ("battery_end_pct", "Battery end", "{:.0f}%"),
     ("charge_used_mah", "Charge used (est.)", "{:.0f} mAh"),
+    ("charge_per_min_mah", "Charge rate", "{:.0f} mAh/min"),
+    ("energy_used_wh", "Energy used (est.)", "{:.2f} Wh"),
+    ("avg_power_w", "Average power", "{:.0f} W"),
     ("max_current_a", "Peak current", "{:.1f} A"),
     ("hover_power_w", "Hover power (est.)", "{:.0f} W"),
+    ("internal_resistance_per_cell_mohm", "Internal resistance / cell",
+     "{:.1f} mOhm"),
     ("motor_means", "Motor averages", "{}"),
     ("motor_worst_deviation_pct", "Worst motor deviation", "{:.1f}%"),
     ("vibration_proxy_ms2", "Vibration proxy", "{:.2f} m/s2"),
@@ -516,6 +692,156 @@ def format_report(result, source="flight log"):
             lines.append("%-26s %s" % (label + ":", fmt.format(metrics[key])))
     lines.append("")
     lines.append("Health verdicts")
+    lines.append("-" * 60)
+    marks = {"ok": "[ok]  ", "warn": "[warn]", "bad": "[bad] "}
+    for v in result["verdicts"]:
+        lines.append("%s %s" % (marks[v["level"]], v["text"]))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Multi-log trend
+# ---------------------------------------------------------------------------
+
+# Metrics tracked across flights, with the direction that means the
+# aircraft or pack is getting worse and a per-flight change large
+# enough to call a trend rather than noise.
+_TREND_METRICS = [
+    ("max_sag_v", "Battery sag (V)", +1, 0.03),
+    ("internal_resistance_per_cell_mohm",
+     "Internal resistance / cell (mOhm)", +1, 0.5),
+    ("motor_worst_deviation_pct", "Worst motor deviation (%)", +1, 0.5),
+    ("vibration_proxy_ms2", "Vibration proxy (m/s2)", +1, 0.2),
+    ("hover_power_w", "Hover power (W)", +1, 5.0),
+    ("voltage_end_v", "Landing voltage (V)", -1, 0.05),
+    ("sats_min", "Worst GPS satellites", -1, 0.5),
+]
+
+
+def _slope(values):
+    """Least-squares slope of values against flight index 0, 1, 2..."""
+    n = len(values)
+    if n < 2:
+        return 0.0
+    xs = list(range(n))
+    mx = statistics.fmean(xs)
+    my = statistics.fmean(values)
+    denom = sum((x - mx) ** 2 for x in xs)
+    if denom == 0:
+        return 0.0
+    return sum((x - mx) * (y - my) for x, y in zip(xs, values)) / denom
+
+
+def analyze_many(paths):
+    """Analyze several logs in the order given and trend the health
+    metrics across them. Order matters: pass logs oldest first.
+    Returns per-flight results plus trend verdicts. A single bad
+    flight is noise; a metric moving the wrong way flight after
+    flight is the pack ageing, a motor tiring, or a frame loosening,
+    and that is what this catches."""
+    flights = []
+    for path in paths:
+        result = analyze_file(path)
+        flights.append({"source": str(path),
+                        "metrics": result["metrics"],
+                        "verdicts": result["verdicts"]})
+    trends = []
+    verdicts = []
+    for key, label, worse_sign, noise_floor in _TREND_METRICS:
+        values = [f["metrics"][key] for f in flights
+                  if key in f["metrics"]]
+        if len(values) < 3:
+            continue
+        slope = _slope(values)
+        trend = {
+            "metric": key,
+            "label": label,
+            "values": values,
+            "first": values[0],
+            "last": values[-1],
+            "change_per_flight": round(slope, 4),
+            "flights": len(values),
+        }
+        trends.append(trend)
+        worsening = slope * worse_sign
+        if worsening > noise_floor:
+            verdicts.append({
+                "level": "warn",
+                "text": "%s is getting worse across %d flights: "
+                        "%.2f to %.2f, about %+.2f per flight. "
+                        "One flight is noise, a steady drift is a "
+                        "part wearing out."
+                        % (label, len(values), values[0], values[-1],
+                           slope),
+            })
+        elif worsening < -noise_floor:
+            verdicts.append({
+                "level": "ok",
+                "text": "%s is improving across %d flights: %.2f "
+                        "to %.2f, about %+.2f per flight."
+                        % (label, len(values), values[0], values[-1],
+                           slope),
+            })
+        else:
+            verdicts.append({
+                "level": "ok",
+                "text": "%s is stable across %d flights (%.2f to "
+                        "%.2f, no steady drift)."
+                        % (label, len(values), values[0], values[-1]),
+            })
+    if not verdicts:
+        verdicts.append({
+            "level": "warn",
+            "text": "Not enough shared metrics across these logs to "
+                    "trend anything. Three or more logs with voltage "
+                    "and current would unlock the battery trend.",
+        })
+    totals = {
+        "flights": len(flights),
+        "total_airborne_s": round(sum(
+            f["metrics"].get("airborne_time_s",
+                             f["metrics"].get("duration_s", 0))
+            for f in flights), 1),
+        "total_distance_m": round(sum(
+            f["metrics"].get("distance_m", 0) for f in flights), 1),
+        "total_charge_mah": round(sum(
+            f["metrics"].get("charge_used_mah", 0) for f in flights), 0),
+    }
+    return {"flights": flights, "trends": trends,
+            "verdicts": verdicts, "totals": totals}
+
+
+def format_trend_report(result):
+    lines = ["Flight log trend: %d flights" % result["totals"]["flights"],
+             "=" * 60]
+    for i, flight in enumerate(result["flights"], 1):
+        m = flight["metrics"]
+        bits = []
+        if "duration_s" in m:
+            bits.append("%.0f s" % m["duration_s"])
+        if "max_altitude_m" in m:
+            bits.append("max %.0f m" % m["max_altitude_m"])
+        if "max_sag_v" in m:
+            bits.append("sag %.2f V" % m["max_sag_v"])
+        if "internal_resistance_per_cell_mohm" in m:
+            bits.append("IR %.1f mOhm/cell"
+                        % m["internal_resistance_per_cell_mohm"])
+        if "motor_worst_deviation_pct" in m:
+            bits.append("motor dev %.1f%%"
+                        % m["motor_worst_deviation_pct"])
+        if "vibration_proxy_ms2" in m:
+            bits.append("vib %.2f" % m["vibration_proxy_ms2"])
+        lines.append("%2d. %s: %s" % (i, flight["source"],
+                                      ", ".join(bits) or "no metrics"))
+    totals = result["totals"]
+    lines.append("")
+    lines.append("Totals: %.1f s airborne, %.0f m travelled, "
+                 "%.0f mAh used across these flights."
+                 % (totals["total_airborne_s"],
+                    totals["total_distance_m"],
+                    totals["total_charge_mah"]))
+    lines.append("")
+    lines.append("Trend verdicts (oldest to newest, in the order given)")
     lines.append("-" * 60)
     marks = {"ok": "[ok]  ", "warn": "[warn]", "bad": "[bad] "}
     for v in result["verdicts"]:
